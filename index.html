@@ -28,7 +28,7 @@
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     body { height: 100vh; display: flex; background: var(--primary-bg); overflow: hidden; font-family: 'Segoe UI', Tahoma, sans-serif; }
     video { display: none; }
-    canvas { flex: 1; width: 100%; height: 100%; display: block; }
+    canvas { flex: 1; width: 100%; height: 100%; display: block; object-fit: contain; }
     .controls {
       position: absolute;
       bottom: 5%; left: 50%; transform: translateX(-50%);
@@ -56,9 +56,9 @@
       .controls button, .controls label { width: 90%; }
     }
   </style>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"></script>
 </head>
 <body>
   <canvas id="canvas"></canvas>
@@ -102,10 +102,34 @@
     let chroma = true;
     let uiVisible = true;
     let autoTrack = false;
-    let faceBox = { x: 0.5, y: 0.5, w: 0, h: 0 };
+
+    // Auto Track stabilizer. Position and zoom are filtered separately and all timing is in seconds, so the
+    // result does not depend on frame rate. Face width is EMA-smoothed, and the zoom goal only moves when that
+    // width leaves a ±zoomBand window, so landmark jitter and small movements leave the zoom still.
+    const AT = {
+      sizeTau: 0.35,    // face-width smoothing time constant (s)
+      zoomTau: 0.6,     // zoom approach time constant (s)
+      zoomRate: 0.35,   // max zoom change per second
+      zoomBand: 0.06,   // zoom retargets only when the width-based target is more than 6% away from the goal
+      settleMs: 1000,   // after (re)acquiring a face, the width filter settles before zoom may retarget
+      posTau: 0.2,      // pan approach time constant (s)
+      posRate: 0.6,     // max pan change per second (frame units)
+      graceMs: 1000,    // dropouts shorter than this keep filter state; longer ones re-acquire
+      outlierW: 0.35,   // width jump (relative) that is held back as an outlier
+      outlierXY: 0.25,  // centre jump (frame units) that is held back as an outlier
+      outlierFrames: 3  // held-back jumps before a persistent change is accepted
+    };
+    const track = { x: 0.5, y: 0.5, w: 0, seen: -Infinity, since: -Infinity, outliers: 0, zoomGoal: 1 };
+    const zoomEl = document.getElementById('zoom');
+    const panXEl = document.getElementById('panX');
+    const panYEl = document.getElementById('panY');
+    const ZOOM_MIN = +zoomEl.min, ZOOM_MAX = +zoomEl.max;   // Auto Track uses the manual zoom limits
+    let lastFrameT = performance.now();
 
     const maskCan = document.createElement('canvas');
     const maskCtx = maskCan.getContext('2d');
+    const featherCan = document.createElement('canvas');
+    const featherCtx = featherCan.getContext('2d');
 
     // UI events
     document.getElementById('toggleUI').addEventListener('click', () => {
@@ -122,11 +146,15 @@
 
     document.getElementById('toggleMode').addEventListener('click', () => {
       mode ^= 1;
-      seg.setOptions({ modelSelection: mode });
+      if (seg) seg.setOptions({ modelSelection: mode });
       document.getElementById('toggleMode').innerText = `Mode: ${mode}`;
     });
 
-    document.getElementById('autoTrack').addEventListener('change', e => autoTrack = e.target.checked);
+    document.getElementById('autoTrack').addEventListener('change', e => {
+      autoTrack = e.target.checked;
+      if (autoTrack) track.zoomGoal = zoom;   // start from the current framing, no jump
+      for (const el of [zoomEl, panXEl, panYEl]) el.disabled = autoTrack;   // Auto Track owns zoom and pan while on
+    });
     document.getElementById('expand').addEventListener('input', e => expand = parseFloat(e.target.value));
     document.getElementById('feather').addEventListener('input', e => feather = parseFloat(e.target.value));
     document.getElementById('zoom').addEventListener('input', e => zoom = parseFloat(e.target.value));
@@ -143,7 +171,7 @@
       if (!f) return;
       const img = new Image();
       img.src = URL.createObjectURL(f);
-      img.onload = () => bgImage = img;
+      img.onload = () => { bgImage = img; URL.revokeObjectURL(img.src); };
     });
 
     document.getElementById('uploadURL').addEventListener('click', () => {
@@ -164,27 +192,75 @@
       });
     });
 
+    // Face mesh bounding box in frame units, or null when the mesh is empty, zero-sized, non-finite or clipped
+    // by the frame edge (clipping shrinks the box and would falsely zoom in)
+    function measureFace(lm) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of lm) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const w = maxX - minX;
+      if (!(w > 0.02 && w < 1) || minX < 0 || minY < 0 || maxX > 1 || maxY > 1) return null;
+      return { x: (minX + maxX) / 2, y: (minY + maxY) / 2, w };
+    }
+
+    // Folds one measurement into the tracker. Suspected outliers are held back for a few measurements. A short
+    // dropout keeps the filter state; a long one re-acquires from the first new measurement.
+    function ingestFace(m, now) {
+      const t = track;
+      const lost = now - t.seen > AT.graceMs;
+      const jump = !lost && (Math.abs(m.w / t.w - 1) > AT.outlierW || Math.abs(m.x - t.x) > AT.outlierXY || Math.abs(m.y - t.y) > AT.outlierXY);
+      if (jump && t.outliers < AT.outlierFrames) { t.outliers++; return; }
+      if (lost || jump) {
+        t.w = m.w; t.x = m.x; t.y = m.y; t.since = now;
+      } else {
+        t.w += (1 - Math.exp(-(now - t.seen) / 1000 / AT.sizeTau)) * (m.w - t.w);
+        t.x = m.x; t.y = m.y;   // position is smoothed in autoTrackStep
+      }
+      t.seen = now;
+      t.outliers = 0;
+    }
+
+    // Exponential approach toward goal, limited to maxRate units per second
+    function follow(cur, goal, dt, tau, maxRate) {
+      const lim = maxRate * dt;
+      return cur + Math.min(Math.max((goal - cur) * (1 - Math.exp(-dt / tau)), -lim), lim);
+    }
+
+    // Moves zoom and pan toward their goals; runs once per processed frame while Auto Track is on
+    function autoTrackStep(dt) {
+      if (!(track.w > 0)) return;   // no face measured yet: keep the manual framing
+      const now = performance.now();
+      if (now - track.seen <= AT.graceMs && now - track.since > AT.settleMs) {   // retarget only while measured and settled
+        const tz = Math.min(Math.max(autoZoom / track.w, ZOOM_MIN), ZOOM_MAX);
+        if (tz === ZOOM_MIN || tz === ZOOM_MAX || Math.abs(tz - track.zoomGoal) > AT.zoomBand * track.zoomGoal) track.zoomGoal = tz;
+      }
+      zoom = follow(zoom, track.zoomGoal, dt, AT.zoomTau, AT.zoomRate);
+      panX = follow(panX, 0.5 - track.x + autoOffX, dt, AT.posTau, AT.posRate);
+      panY = follow(panY, 0.5 - track.y + autoOffY, dt, AT.posTau, AT.posRate);
+    }
+
     // Face mesh callback
     function onFace(results) {
-      if (results.multiFaceLandmarks.length) {
-        const lm = results.multiFaceLandmarks[0];
-        let minX = 1, minY = 1, maxX = 0, maxY = 0;
-        lm.forEach(p => {
-          minX = Math.min(minX, p.x);
-          minY = Math.min(minY, p.y);
-          maxX = Math.max(maxX, p.x);
-          maxY = Math.max(maxY, p.y);
-        });
-        faceBox = { x: (minX + maxX) / 2, y: (minY + maxY) / 2, w: (maxX - minX), h: (maxY - minY) };
-      }
+      const lm = results.multiFaceLandmarks?.[0];
+      const m = lm && measureFace(lm);
+      if (m) ingestFace(m, performance.now());
     }
 
     // Composite frame
     function onResults(r) {
+      const now = performance.now();
+      const dt = Math.min((now - lastFrameT) / 1000, 0.1);
+      lastFrameT = now;
       if (!r.segmentationMask) return;
       const w = video.videoWidth, h = video.videoHeight;
-      canvas.width = w; canvas.height = h;
-      maskCan.width = w; maskCan.height = h;
+      if (canvas.width !== w || canvas.height !== h) {   // assigning a size clears the canvas, so only on change
+        canvas.width = maskCan.width = featherCan.width = w;
+        canvas.height = maskCan.height = featherCan.height = h;
+      }
 
       // Mask expand & threshold
       maskCtx.clearRect(0, 0, w, h);
@@ -200,24 +276,18 @@
 
       // Feather
       if (feather > 0) {
-        const tmp = document.createElement('canvas'); tmp.width = w; tmp.height = h;
-        const tctx = tmp.getContext('2d');
-        tctx.putImageData(maskCtx.getImageData(0, 0, w, h), 0, 0);
+        featherCtx.clearRect(0, 0, w, h);
+        featherCtx.drawImage(maskCan, 0, 0);
         maskCtx.clearRect(0, 0, w, h);
         maskCtx.filter = `blur(${feather}px)`;
-        maskCtx.drawImage(tmp, 0, 0);
+        maskCtx.drawImage(featherCan, 0, 0);
         maskCtx.filter = 'none';
       }
 
-      // Auto track adjustments
-      if (autoTrack && faceBox.w > 0) {
-        const computedZoom = (1 / faceBox.w) * autoZoom;
-        zoom = computedZoom;
-        panX = (0.5 - faceBox.x) + autoOffX;
-        panY = (0.5 - faceBox.y) + autoOffY;
-        document.getElementById('zoom').value = zoom.toFixed(2);
-        document.getElementById('panX').value = panX.toFixed(2);
-        document.getElementById('panY').value = panY.toFixed(2);
+      // Auto Track: stabilized zoom and pan; the disabled sliders mirror the applied values
+      if (autoTrack) {
+        autoTrackStep(dt);
+        zoomEl.value = zoom; panXEl.value = panX; panYEl.value = panY;
       }
 
       // Draw
@@ -245,28 +315,28 @@
 
     async function setup() {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        video.srcObject = stream;
-        await video.play();
+        seg = new SelfieSegmentation({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/${f}` });
+        seg.setOptions({ modelSelection: mode });
+        seg.onResults(onResults);
+        faceMesh = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/${f}` });
+        faceMesh.setOptions({ maxNumFaces: 1, minDetectionConfidence: 0.5 });
+        faceMesh.onResults(onFace);
+        cam = new Camera(video, {
+          onFrame: async () => {
+            try {
+              await seg.send({ image: video });
+              if (autoTrack) await faceMesh.send({ image: video });
+            } catch (e) {
+              console.error('Frame error:', e);   // camera_utils stops its loop if onFrame rejects, so catch here
+            }
+          },
+          width: 640,
+          height: 480
+        });
+        await cam.start();   // camera_utils opens the webcam itself and alerts if that fails
       } catch (e) {
-        console.error('Webcam error:', e);
-        return;
+        console.error('Setup error:', e);
       }
-      seg = new SelfieSegmentation({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${f}` });
-      seg.setOptions({ modelSelection: 0 });
-      seg.onResults(onResults);
-      faceMesh = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}` });
-      faceMesh.setOptions({ maxNumFaces: 1, minDetectionConfidence: 0.5 });
-      faceMesh.onResults(onFace);
-      cam = new Camera(video, {
-        onFrame: async () => {
-          await seg.send({ image: video });
-          if (autoTrack) await faceMesh.send({ image: video });
-        },
-        width: 640,
-        height: 480
-      });
-      cam.start();
     }
     setup();
   </script>
